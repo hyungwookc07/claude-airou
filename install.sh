@@ -133,9 +133,18 @@ if [ "$should_run_setup" -eq 1 ]; then
         # Starting our own copy would leave it running outside launchd until the next login,
         # so hand the restart to launchd and only fall back to running it ourselves.
         if [ -f "$LAUNCH_AGENT_PLIST" ]; then
-          if launchctl kickstart "gui/$(id -u)/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1; then
-            started_by="launchd"
-          fi
+          # The first spawn right after the binary was replaced can be killed by macOS
+          # with OS_REASON_CODESIGNING (the file changed under launchd); a second
+          # kickstart goes through. So verify the process survived, retry once, and only
+          # then fall back to running it ourselves.
+          for attempt in 1 2; do
+            launchctl kickstart "gui/$(id -u)/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1 || break
+            sleep 2
+            if pgrep -f "$BINARY_NAME run" >/dev/null 2>&1; then
+              started_by="launchd"
+              break
+            fi
+          done
         fi
         if [ -z "$started_by" ]; then
           # nohup so closing the terminal that ran the installer does not take the pet with it.
