@@ -1,15 +1,15 @@
 //! Single-instance lock for the overlay, at `paths::overlay_lock_file()`.
 //!
-//! The Swift app uses `flock` (the lock vanishes with the process). Without `libc`
-//! there is no portable `flock`/`kill(pid, 0)` in std, so the Rust overlay uses a
-//! pragmatic pid file instead: the lock file holds the owner's pid; a lock is treated
-//! as **live** when it parses to a different pid AND its mtime is younger than one day.
-//! Anything else (our own pid after a crash-restart, unparsable content, or an old
-//! mtime) is considered stale and replaced. Limitation, documented in the report: a
-//! crashed overlay can hold the lock for up to a day unless the file is deleted; a
-//! second instance started more than a day later than the first one's last write would
-//! wrongly steal the lock (the running overlay refreshes its mtime every tick to
-//! prevent that).
+//! The Swift app uses `flock` (the lock vanishes with the process). The Rust overlay
+//! uses a pid file: the lock holds the owner's pid, and a lock is treated as **live**
+//! only when that pid parses, belongs to someone else, `kill(pid, 0)` says the process
+//! actually exists, AND the mtime is younger than one day. A dead owner — crash,
+//! SIGKILL, logout — is recognised immediately; before the liveness probe existed, its
+//! lock kept every restart printing "already running" for up to a day.
+//!
+//! The mtime window stays as the guard against pid reuse (a live unrelated process that
+//! inherited the pid). It must stay generous: a machine asleep for hours does not tick,
+//! and the owner is still the owner when it wakes.
 
 use std::path::Path;
 use std::time::SystemTime;
@@ -44,6 +44,9 @@ fn is_held_by_other(path: &Path, our_pid: u32, now: SystemTime) -> bool {
     if pid == our_pid {
         return false; // our own leftover (pid reuse of ourselves): stale
     }
+    if !process_is_alive(pid) {
+        return false; // the owner is gone; a dead process holds nothing
+    }
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -55,6 +58,18 @@ fn is_held_by_other(path: &Path, our_pid: u32, now: SystemTime) -> bool {
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(0.0); // mtime in the future: treat as fresh (age 0)
     age_secs < LOCK_STALE_AFTER_SECS
+}
+
+/// True when a process with this pid exists right now (`kill(pid, 0)`). EPERM means
+/// "exists, but not ours to signal" — still alive for our purposes.
+fn process_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// (Re)writes our pid into the lock. Also used every tick to refresh the mtime so the
@@ -94,21 +109,52 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "42");
     }
 
-    #[test]
-    fn refuses_when_fresh_lock_held_by_other_pid() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("overlay.lock");
-        write_pid(&path, 1000);
-        assert_eq!(acquire(&path, 42, SystemTime::now()), LockOutcome::AlreadyRunning);
-        // The original owner's pid must still be in the file.
-        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "1000");
+    /// A foreign pid that is guaranteed alive for the duration of the test.
+    fn alive_foreign_pid() -> u32 {
+        std::os::unix::process::parent_id()
+    }
+
+    /// A pid that was just proven dead: a child we spawned and already reaped.
+    fn dead_pid() -> u32 {
+        let child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let pid = child.id();
+        let mut child = child;
+        let _ = child.wait();
+        pid
     }
 
     #[test]
-    fn steals_lock_older_than_a_day() {
+    fn refuses_when_fresh_lock_held_by_a_living_process() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("overlay.lock");
-        write_pid(&path, 1000);
+        let owner = alive_foreign_pid();
+        write_pid(&path, owner);
+        assert_eq!(acquire(&path, 42, SystemTime::now()), LockOutcome::AlreadyRunning);
+        // The original owner's pid must still be in the file.
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), owner.to_string());
+    }
+
+    #[test]
+    fn steals_a_fresh_lock_whose_owner_is_dead() {
+        // The case that kept biting for real: SIGKILL / crash / logout leaves the lock
+        // behind with a fresh mtime, and every restart used to print "already running"
+        // until the file aged out a day later.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlay.lock");
+        write_pid(&path, dead_pid());
+        assert_eq!(acquire(&path, 42, SystemTime::now()), LockOutcome::Acquired);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "42");
+    }
+
+    #[test]
+    fn steals_lock_older_than_a_day_even_from_a_living_process() {
+        // Pid-reuse guard: the owner pid is alive but the mtime is ancient, so it cannot
+        // be a real overlay (a real one touches the lock every tick).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlay.lock");
+        write_pid(&path, alive_foreign_pid());
         let future = SystemTime::now() + Duration::from_secs(25 * 60 * 60);
         assert_eq!(acquire(&path, 42, future), LockOutcome::Acquired);
         assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "42");
