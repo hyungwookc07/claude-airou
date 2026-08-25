@@ -95,8 +95,9 @@ Still missing / different:
 - Badge icons are hand-drawn shapes rather than SF Symbols (same sizes/colours; the gear
   and wave are approximations).
 - Session cleanup on SIGTERM is best-effort (no signal-handling crate); the overlay's
-  stale-state decay covers the gap. Killing the overlay with SIGKILL leaves the pid lock
-  behind for up to a day (delete `overlay.lock` or wait) — the Swift app uses `flock`.
+  stale-state decay covers the gap. The single-instance lock is a pid file, but a dead
+  owner is detected with `kill(pid, 0)` at startup, so a SIGKILLed or crashed overlay no
+  longer blocks the next start (the Swift app used `flock` for the same effect).
 - The bubble's disappearance is immediate (Swift fades it out over 0.16 s) and the
   label capsule width snaps when the badge appears (Swift animates it).
 
