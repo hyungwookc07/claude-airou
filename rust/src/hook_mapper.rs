@@ -144,6 +144,9 @@ impl HookInput {
     pub fn error_type(&self) -> Option<&str> {
         self.string("error_type")
     }
+    pub fn prompt(&self) -> Option<&str> {
+        self.string("prompt")
+    }
     pub fn session_start_source(&self) -> Option<&str> {
         self.string("source")
     }
@@ -437,6 +440,25 @@ pub enum Resolution {
     Keep(String),
 }
 
+/// The first prompt that says what the session is for. Slash commands, text Claude Code
+/// injects on the user's behalf (`<command-name>…`, `<task-notification>…`) and one-word
+/// replies ("ok", "ㅇㅇ") say nothing about the work, so they wait for a better one.
+fn task_from_prompt(input: &HookInput) -> Option<String> {
+    const MINIMUM_TASK_CHARACTERS: usize = 4;
+    const MAXIMUM_STORED_CHARACTERS: usize = 80;
+    if input.hook_event_name() != "UserPromptSubmit" {
+        return None;
+    }
+    let prompt = input.prompt()?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if prompt.starts_with('/') || prompt.starts_with('<') {
+        return None;
+    }
+    if prompt.chars().filter(|c| !c.is_whitespace()).count() < MINIMUM_TASK_CHARACTERS {
+        return None;
+    }
+    Some(crate::model::truncate_label(&prompt, MAXIMUM_STORED_CHARACTERS))
+}
+
 /// Port of `HookMergePolicy.resolve` — decides whether a freshly mapped event may overwrite
 /// the session's current snapshot (protects waiting_approval/needs_input from sibling tools
 /// and subagent chatter; carries pending_tool_use_id).
@@ -528,6 +550,9 @@ pub fn resolve(
         updated_at_epoch_seconds: now_secs,
         pending_tool_use_id: None,
         active_agents: agents,
+        task: existing
+            .and_then(|existing| existing.task.clone())
+            .or_else(|| task_from_prompt(input)),
     };
     if mapped_state.is_attention_needed() {
         // PermissionRequest / PreToolUse(AskUserQuestion) carry tool_use_id; a Notification
@@ -565,6 +590,40 @@ mod tests {
                 tool_name: tool_name.map(str::to_string),
             }
         );
+    }
+
+    #[test]
+    fn the_first_real_prompt_becomes_the_task_and_stays() {
+        let now = now_epoch_secs();
+        let prompt = |text: &str| input(json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": "/w", "prompt": text}));
+        let write = |existing: Option<&SessionSnapshot>, event: &HookInput| match resolve(existing, event, PetState::Thinking, "Thinking…", None, now) {
+            Resolution::Write(snapshot) => snapshot,
+            other => panic!("expected a write, got {other:?}"),
+        };
+
+        // Slash commands, injected text and one-word replies say nothing about the work.
+        let mut snapshot = write(None, &prompt("/model opus"));
+        for text in ["ㅇㅇ", "ok", "<command-name>/clear</command-name>", "   "] {
+            snapshot = write(Some(&snapshot), &prompt(text));
+            assert!(snapshot.task.is_none(), "{text:?} is not a task");
+        }
+
+        snapshot = write(Some(&snapshot), &prompt("펫 밑에\n  무슨 작업인지 보여줘"));
+        assert_eq!(snapshot.task.as_deref(), Some("펫 밑에 무슨 작업인지 보여줘"));
+
+        // Later prompts and other events keep it.
+        snapshot = write(Some(&snapshot), &prompt("그리고 테스트도 추가해줘"));
+        let tool = input(json!({"hook_event_name": "PreToolUse", "session_id": "s", "cwd": "/w", "tool_name": "Read"}));
+        snapshot = match resolve(Some(&snapshot), &tool, PetState::Working, "Reading", Some("Read"), now) {
+            Resolution::Write(snapshot) => snapshot,
+            other => panic!("expected a write, got {other:?}"),
+        };
+        assert_eq!(snapshot.task.as_deref(), Some("펫 밑에 무슨 작업인지 보여줘"));
+
+        // A very long first prompt is stored cut, not whole.
+        let long = "a".repeat(500);
+        let fresh = write(None, &prompt(&long));
+        assert_eq!(fresh.task.unwrap().chars().count(), 80);
     }
 
     // MARK: mapper events
@@ -985,6 +1044,7 @@ mod tests {
             updated_at_epoch_seconds: now_epoch_secs(),
             pending_tool_use_id: pending.map(str::to_string),
             active_agents: Vec::new(),
+            task: None,
         }
     }
 

@@ -91,6 +91,7 @@ fn run_simulate_impl(positional: &[String], parsed: &Parsed, sleep: &dyn Fn(f64)
             updated_at_epoch_seconds: now_epoch_secs(),
             pending_tool_use_id: None,
             active_agents: Vec::new(),
+            task: None,
         };
         match store.write(&snapshot) {
             Ok(()) => println!("{}: {message}", state.raw()),
@@ -1008,6 +1009,7 @@ mod tests {
             updated_at_epoch_seconds: now_epoch_secs() - age,
             pending_tool_use_id: None,
             active_agents: Vec::new(),
+            task: None,
         }
     }
 
@@ -1023,6 +1025,7 @@ mod tests {
             total_input_tokens: None,
             total_output_tokens: None,
             model_display_name: None,
+            session_name: None,
             five_hour_used_percentage: None,
             five_hour_resets_at_epoch_seconds: None,
             seven_day_used_percentage: None,

@@ -220,6 +220,7 @@ mod tests {
             updated_at_epoch_seconds: now_epoch_secs(),
             pending_tool_use_id: None,
             active_agents: Vec::new(),
+            task: None,
         }
     }
 
