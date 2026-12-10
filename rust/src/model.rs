@@ -123,6 +123,17 @@ impl PetState {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // overlay + hook mapper
+/// Keeps at most `maximum` characters, ending in `…` when anything was cut.
+pub fn truncate_label(text: &str, maximum: usize) -> String {
+    if text.chars().count() <= maximum {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(maximum.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
+}
+
 pub fn now_epoch_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -155,6 +166,11 @@ pub struct SessionSnapshot {
     /// in a while simply stops counting, so every one of those leaks heals itself.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub active_agents: Vec<ActiveAgent>,
+    /// What the session is about, in the user's words: the first real prompt it was given
+    /// (slash commands and one-word replies skipped). The label under the pet falls back
+    /// to it when Claude Code has not named the session yet (see [`Self::display_label`]).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub task: Option<String>,
 }
 
 /// One subagent working for a session.
@@ -195,6 +211,25 @@ impl SessionSnapshot {
             name
         }
     }
+
+    /// The label under the pet: what the session is working on, so two sessions in the
+    /// same folder can be told apart. Claude Code's session name wins (the user's
+    /// `/rename`, else its AI title), then the first prompt, then the folder name.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // overlay-only
+    pub fn display_label(&self, usage: Option<&SessionUsageSnapshot>) -> String {
+        usage
+            .and_then(|usage| usage.session_name.as_deref())
+            .or(self.task.as_deref())
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|text| !text.is_empty())
+            .map(|text| truncate_label(&text, Self::MAXIMUM_LABEL_CHARACTERS))
+            .unwrap_or_else(|| self.project_name())
+    }
+
+    /// The label capsule shows one line of about this much; the renderer still measures
+    /// and ellipsises, this only keeps the stored text and the layout estimate sane.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // overlay-only
+    pub const MAXIMUM_LABEL_CHARACTERS: usize = 24;
 
     pub fn age_secs(&self) -> f64 {
         now_epoch_secs() - self.updated_at_epoch_seconds
@@ -298,6 +333,10 @@ pub struct SessionUsageSnapshot {
     pub total_output_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub model_display_name: Option<String>,
+    /// The session's name from the status line: the `/rename` / `--name` name, otherwise
+    /// Claude Code's AI-generated title. Absent until one exists.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub session_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub effort_level: Option<EffortLevel>,
 
@@ -389,6 +428,9 @@ impl SessionUsageSnapshot {
         if self.model_display_name.is_none() {
             self.model_display_name = previous.model_display_name.clone();
         }
+        if self.session_name.is_none() {
+            self.session_name = previous.session_name.clone();
+        }
         // Without this the aura blinks off every time an update arrives from a source that
         // did not see the level (an older transcript line, a model without the parameter).
         if self.effort_level.is_none() {
@@ -428,6 +470,9 @@ impl SessionUsageSnapshot {
                 }
                 if result.model_display_name.is_none() {
                     result.model_display_name = self.model_display_name.clone();
+                }
+                if result.session_name.is_none() {
+                    result.session_name = self.session_name.clone();
                 }
             }
         }
@@ -608,6 +653,48 @@ mod tests {
     }
 
     #[test]
+    fn display_label_prefers_session_name_then_task_then_folder() {
+        let mut snapshot: SessionSnapshot = serde_json::from_str(
+            r#"{"cwd":"/Users/me/airou","lastEventName":"Stop","message":"","sessionId":"s","state":"done","updatedAtEpochSeconds":1.0}"#,
+        )
+        .unwrap();
+        assert!(snapshot.task.is_none(), "files written before the field existed still load");
+        assert_eq!(snapshot.display_label(None), "airou");
+
+        snapshot.task = Some("  펫 이름표에\n작업 내용  ".into());
+        assert_eq!(snapshot.display_label(None), "펫 이름표에 작업 내용");
+
+        let mut usage: SessionUsageSnapshot = serde_json::from_str(
+            r#"{"sessionId":"s","source":"status_line","updatedAtEpochSeconds":1.0}"#,
+        )
+        .unwrap();
+        assert_eq!(snapshot.display_label(Some(&usage)), "펫 이름표에 작업 내용", "no name yet");
+        usage.session_name = Some("Show the task under each pet, not the folder".into());
+        let label = snapshot.display_label(Some(&usage));
+        assert_eq!(label.chars().count(), SessionSnapshot::MAXIMUM_LABEL_CHARACTERS);
+        assert!(label.starts_with("Show the task") && label.ends_with('…'), "{label}");
+
+        // Blank text is no label.
+        usage.session_name = Some("   ".into());
+        snapshot.task = None;
+        assert_eq!(snapshot.display_label(Some(&usage)), "airou");
+    }
+
+    #[test]
+    fn a_transcript_update_keeps_the_session_name() {
+        let status_line: SessionUsageSnapshot = serde_json::from_str(
+            r#"{"sessionId":"s","source":"status_line","updatedAtEpochSeconds":0.0,"sessionName":"Fix lock"}"#,
+        )
+        .unwrap();
+        let transcript: SessionUsageSnapshot = serde_json::from_str(
+            r#"{"sessionId":"s","source":"transcript","updatedAtEpochSeconds":1000.0,"contextTokens":5}"#,
+        )
+        .unwrap();
+        let merged = status_line.merged(&transcript, 1000.0).expect("status line reading is stale");
+        assert_eq!(merged.session_name.as_deref(), Some("Fix lock"));
+    }
+
+    #[test]
     fn a_merge_never_loses_a_known_effort_level() {
         let base = SessionUsageSnapshot {
             session_id: "s1".into(),
@@ -620,6 +707,7 @@ mod tests {
             total_input_tokens: None,
             total_output_tokens: None,
             model_display_name: None,
+            session_name: None,
             five_hour_used_percentage: None,
             five_hour_resets_at_epoch_seconds: None,
             seven_day_used_percentage: None,
@@ -693,6 +781,7 @@ mod tests {
             total_input_tokens: None,
             total_output_tokens: None,
             model_display_name: None,
+            session_name: None,
             five_hour_used_percentage: None,
             five_hour_resets_at_epoch_seconds: None,
             seven_day_used_percentage: None,
@@ -718,6 +807,7 @@ mod tests {
             updated_at_epoch_seconds: now_epoch_secs() - 10.0,
             pending_tool_use_id: None,
             active_agents: Vec::new(),
+            task: None,
         };
         assert_eq!(snapshot.effective_state(), PetState::Idle);
     }
@@ -735,6 +825,7 @@ mod tests {
                 updated_at_epoch_seconds: now_epoch_secs() - 3.0 * 60.0 * 60.0,
                 pending_tool_use_id: None,
                 active_agents: Vec::new(),
+                task: None,
             };
             assert_eq!(snapshot.effective_state(), state, "{state:?} must not decay");
         }
@@ -752,6 +843,7 @@ mod tests {
             updated_at_epoch_seconds: now_epoch_secs(),
             pending_tool_use_id: None,
             active_agents: Vec::new(),
+            task: None,
         };
         // Fresh resume: the wave is still showing.
         assert!(!snapshot.is_opened_without_activity());

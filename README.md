@@ -128,7 +128,7 @@ claude-airou install-mcp [--print]     / uninstall-mcp
 **Click** the pet to pet it (hearts + a line of dialogue), **drag** to move, **right-click** (or the menu bar 🐾) for the menu:
 choose pet · size (Small/Medium/Large) · sessions (pin one) · gauge metric · show all sessions side by side · hide speech bubbles · click-through · hide pet · reset position · install hooks · open hook log.
 
-Under each pet: a **battery gauge** (context window remaining by default; switch to the 5-hour / 7-day rate-limit remaining or off in menu → Gauge) and the **session label with the status icon** (red clock = waiting for approval, ⚙️ working, ✅ done, …).
+Under each pet: a **battery gauge** (context window remaining by default; switch to the 5-hour / 7-day rate-limit remaining or off in menu → Gauge) and the **session label with the status icon** (red clock = waiting for approval, ⚙️ working, ✅ done, …). The label says what the session is working on: its name (`/rename`, or Claude Code's own title, which reaches the pet through the status line), else the first prompt you gave it, else the folder name.
 
 ### Battery gauge
 
@@ -138,7 +138,7 @@ Sessions that never run a status line (e.g. some desktop-app sessions) still get
 
 ### Several sessions at once
 
-Collapsed, the pet shows the session that matters most (waiting for approval > busy > most recent) with a `project +N` badge — a red dot on it means *another* session is waiting on you. **Click the pet to fan the sessions out**: the current one stays in the middle at full size and the others line up left and right at 70 %, each with its own expression, status badge and project name.
+Collapsed, the pet shows the session that matters most (waiting for approval > busy > most recent) with a `task +N` badge — a red dot on it means *another* session is waiting on you. **Click the pet to fan the sessions out**: the current one stays in the middle at full size and the others line up left and right at 70 %, each with its own expression, status badge and label.
 
 ![sessions](docs/sessions.png)
 

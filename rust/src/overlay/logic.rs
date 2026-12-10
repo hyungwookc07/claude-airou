@@ -17,6 +17,9 @@ pub const AGENT_SHADOW_PLACEMENTS: [(f32, f32, f32); MAXIMUM_DRAWN_AGENT_SHADOWS
     [(-0.36, 0.14, 0.52), (0.36, 0.14, 0.46), (0.0, 0.28, 0.40)];
 use std::collections::HashMap;
 
+/// Characters of the focused session's label kept in front of a "+N" count.
+const COLLAPSED_LABEL_CHARACTERS_BEFORE_COUNT: usize = 14;
+
 /// Seconds a pet-click reaction phrase stays on screen (Swift: `petReactionDurationSeconds`).
 pub const PET_REACTION_DURATION_SECS: f64 = 2.5;
 /// How long the side cards take to fold back into the primary before the row collapses
@@ -279,16 +282,25 @@ impl OverlayModel {
         self.pet_reaction_message.as_deref().unwrap_or(&self.display_message)
     }
 
-    /// Swift `collapsedLabel`: "project", "project +N", or "no session".
+    /// The label under a session's pet: what it is working on (see
+    /// `SessionSnapshot::display_label`), not just the folder it runs in.
+    pub fn session_label(&self, session: &SessionSnapshot) -> String {
+        session.display_label(self.usage_by_session.get(&session.session_id))
+    }
+
+    /// Swift `collapsedLabel`: "task", "task +N", or "no session".
     pub fn collapsed_label(&self) -> String {
         match &self.focused {
             None => "no session".to_string(),
             Some(focused) => {
                 let extra = self.sessions.len().saturating_sub(1);
+                let label = self.session_label(focused);
                 if extra > 0 {
-                    format!("{} +{extra}", focused.project_name())
+                    // Shorter, so the renderer's ellipsis never eats the "+N".
+                    let short = crate::model::truncate_label(&label, COLLAPSED_LABEL_CHARACTERS_BEFORE_COUNT);
+                    format!("{short} +{extra}")
                 } else {
-                    focused.project_name()
+                    label
                 }
             }
         }
@@ -360,7 +372,7 @@ impl OverlayModel {
         match &self.focused {
             Some(session) => format!(
                 "{pet_name} · {}: {}",
-                session.project_name(),
+                self.session_label(session),
                 self.display_state.display_label()
             ),
             None => format!("{pet_name} · waiting for a Claude Code session"),
@@ -442,7 +454,7 @@ impl OverlayModel {
                 .iter()
                 .position(|session| Some(session.session_id.as_str()) == focused_id)
                 .unwrap_or(0);
-            let labels: Vec<String> = row.iter().map(|session| session.project_name()).collect();
+            let labels: Vec<String> = row.iter().map(|session| self.session_label(session)).collect();
             let session_ids: Vec<Option<String>> = row.iter().map(|session| Some(session.session_id.clone())).collect();
             RowLayout::make(
                 inputs.grid,
@@ -632,6 +644,7 @@ mod tests {
             updated_at_epoch_seconds: now_epoch_secs() - age_secs,
             pending_tool_use_id: None,
             active_agents: Vec::new(),
+            task: None,
         }
     }
 
@@ -647,6 +660,7 @@ mod tests {
             total_input_tokens: None,
             total_output_tokens: None,
             model_display_name: None,
+            session_name: None,
             five_hour_used_percentage: None,
             five_hour_resets_at_epoch_seconds: None,
             seven_day_used_percentage: None,
@@ -848,6 +862,29 @@ mod tests {
         model.reload(vec![snapshot("a", "/work/alpha", PetState::Working, 0.0)], vec![], 0.0);
         assert_eq!(model.collapsed_label(), "alpha");
         assert_eq!(model.menu_header("Airou"), "Airou · alpha: Working");
+    }
+
+    #[test]
+    fn labels_say_what_each_session_is_doing() {
+        // Two sessions in the same folder: the folder alone could not tell them apart.
+        let mut named = snapshot("a", "/work/airou", PetState::Working, 0.0);
+        named.task = Some("first prompt loses to the session name".into());
+        let mut prompted = snapshot("b", "/work/airou", PetState::Idle, 1.0);
+        prompted.task = Some("Fix the tray menu".into());
+        let mut titled = usage("a", None, None);
+        titled.session_name = Some("Pet label shows the task".into());
+
+        let mut model = model();
+        model.reload(vec![named.clone(), prompted.clone()], vec![titled], 0.0);
+        assert_eq!(model.session_label(&named), "Pet label shows the task");
+        assert_eq!(model.session_label(&prompted), "Fix the tray menu");
+        // "+N" survives: the label is cut before the count, not by the renderer after it.
+        assert_eq!(model.collapsed_label(), "Pet label sho… +1");
+        assert_eq!(model.menu_header("Airou"), "Airou · Pet label shows the task: Working");
+
+        // Nothing known yet: the folder, as before.
+        model.reload(vec![snapshot("c", "/work/beta", PetState::Idle, 0.0)], vec![], 0.0);
+        assert_eq!(model.collapsed_label(), "beta");
     }
 
     #[test]

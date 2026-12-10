@@ -503,7 +503,13 @@ impl App {
                 .iter()
                 .map(|session| tray::SessionMenuRow {
                     session_id: session.session_id.clone(),
-                    title: format!("{} — {}", session.project_name(), session.effective_state().display_label()),
+                    title: {
+                        // The menu has room for both: what the session is doing, and where.
+                        let label = self.model.session_label(session);
+                        let folder = session.project_name();
+                        let place = if label == folder { label } else { format!("{label} · {folder}") };
+                        format!("{place} — {}", session.effective_state().display_label())
+                    },
                     is_pinned: Some(&session.session_id) == self.model.pinned_session_id.as_ref(),
                 })
                 .collect(),

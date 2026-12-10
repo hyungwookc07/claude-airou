@@ -176,6 +176,12 @@ fn parse_usage(object: &Value, now_secs: f64) -> Option<SessionUsageSnapshot> {
             .and_then(|model| model.get("display_name"))
             .and_then(Value::as_str)
             .map(str::to_string),
+        session_name: object
+            .get("session_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
         five_hour_used_percentage: number(five_hour, "used_percentage"),
         five_hour_resets_at_epoch_seconds: epoch_seconds(five_hour, "resets_at"),
         seven_day_used_percentage: number(seven_day, "used_percentage"),
@@ -438,6 +444,7 @@ fn transcript_estimate_at(
                 .and_then(Value::as_str)
                 .and_then(crate::model::EffortLevel::from_raw),
             model_display_name: if model.is_empty() { None } else { Some(model.to_string()) },
+            session_name: None,
             five_hour_used_percentage: None,
             five_hour_resets_at_epoch_seconds: None,
             seven_day_used_percentage: None,
@@ -523,6 +530,16 @@ mod tests {
         assert_eq!(usage.seven_day_resets_at_epoch_seconds, Some(1755500000.0));
         assert_eq!(usage.total_cost_usd, Some(1.25));
         assert_eq!(usage.effort_level, Some(crate::model::EffortLevel::XHigh));
+    }
+
+    #[test]
+    fn parse_usage_reads_the_session_name() {
+        let usage = parse_usage(&value(r#"{"session_id": "s1", "session_name": " Fix lock "}"#), 0.0).unwrap();
+        assert_eq!(usage.session_name.as_deref(), Some("Fix lock"));
+        // Absent until the session has a /rename name or an AI title; blank counts as absent.
+        for json in [r#"{"session_id": "s1"}"#, r#"{"session_id": "s1", "session_name": ""}"#] {
+            assert!(parse_usage(&value(json), 0.0).unwrap().session_name.is_none(), "{json}");
+        }
     }
 
     #[test]
